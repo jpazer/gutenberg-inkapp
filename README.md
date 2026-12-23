@@ -19,15 +19,18 @@ from gutenberg.org. Unofficial.
 
 ## Install
 
-Copy `gutenberg-0.1.1.xtapp` to the SD card and install it from the
-file browser. Requires Licorice firmware with InkApp API 2.33 and Wi-Fi.
+Download `gutenberg-0.1.1.xtapp` from the
+[Releases page](https://github.com/jpazer/gutenberg-inkapp/releases),
+copy it to the SD card, and install it from the file browser. Requires
+Licorice firmware with InkApp API 2.33 and Wi-Fi.
 
 ## Limitations
 
 - English, public-domain books only (`languages=en`, `copyright=false`),
   and only books that offer an EPUB.
 - Depends on gutendex.com for lists/search; uncached searches can be
-  slow (tens of seconds) on their server.
+  very slow or time out entirely on their server. When that happens the
+  app shows a "didn't reply" popup — tap it to retry.
 - Downloaded EPUBs open from the Bookshelf after exiting the app; the
   app cannot launch the stock reader itself.
 
