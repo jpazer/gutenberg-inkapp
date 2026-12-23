@@ -133,6 +133,8 @@ class Device:
             or True
         files['remove'] = lambda s, name: dev.files.pop(name, None)
         files['exists'] = lambda s, name: name in dev.files
+        files['size'] = lambda s, name: \
+            len(dev.files[name]) if name in dev.files else None
         files['folder'] = lambda s, name: make_folder(dev.folders[name])
         ctx['files'] = files
 
@@ -143,6 +145,13 @@ class Device:
             o = {'url': opts['url']}
             if opts['save']:
                 o['save'] = opts['save']['name']
+            if opts['headers']:
+                o['headers'] = {k: opts['headers'][k]
+                                for k in opts['headers'].keys()}
+            if opts['timeout_ms']:
+                o['timeout_ms'] = opts['timeout_ms']
+            if opts['method']:
+                o['method'] = opts['method']
             dev.requests.append((o, cb))
             handle = lua.table()
             handle['cancel'] = lambda h=None: None
@@ -167,12 +176,15 @@ class Device:
     def load(self):
         self.lua.globals()['on_load'](self.ctx)
 
-    def respond(self, body='', status=200, headers=None, save_bytes=None):
+    def respond(self, body='', status=200, headers=None, save_bytes=None,
+                err=None):
         opts, cb = self.requests.pop(0)
         if save_bytes is not None:
             self.files[opts['save']] = save_bytes.decode('latin-1')
         resp = self.table({'status': status, 'body': body,
                            'headers': headers or {},
+                           'err': err, 'error': err,
+                           'saved': save_bytes is not None,
                            'bytes': len(save_bytes) if save_bytes else
                            len(body)})
         cb(self.ctx, resp)
@@ -235,6 +247,7 @@ dev.tap(240, 658)  # download button
 opts = dev.requests[0][0]
 check(opts['url'].endswith('/1342.epub3.images'), 'epub3 url picked')
 check('save' in opts, 'epub saved to temp file')
+check('headers' not in opts, 'small book: single save, no Range')
 dev.respond(status=302, headers={
     'location': 'https://www.gutenberg.org/cache/epub/1342/'
                 'pg1342-images-3.epub'})
@@ -367,5 +380,72 @@ texts = dev.draw()
 check(not any("didn't reply" in t for t in texts),
       'close dismisses failure popup')
 check(not dev.requests, 'close does not retry')
+
+# 11. Large EPUB: limit_exceeded on single save -> Range parts
+dev = Device()
+dev.load()
+dev.respond(listing([book(2701, 'Moby Dick', 'Melville, Herman')]))
+dev.tap(430, 140)  # row download icon
+dev.respond(status=302, headers={
+    'location': 'https://www.gutenberg.org/cache/epub/2701/'
+                'pg2701-images-3.epub'})
+total = 8400000
+dev.respond(err='http 200 %db, limit_exceeded' % total)
+opts = dev.requests[0][0]
+check(opts['url'].endswith('pg2701-images-3.epub'),
+      'parts use final post-redirect url')
+check(opts.get('headers', {}).get('Range') == 'bytes=0-4194303',
+      'first part is a 4MB Range request')
+check('timeout_ms' not in opts and 'method' not in opts,
+      'ranged save starts with minimal header shape')
+# firmware refuses that shape: ladder advances, same Range retried
+dev.respond(err='invalid_argument')
+opts = dev.requests[0][0]
+check(opts.get('headers', {}).get('Range') == 'bytes=0-4194303'
+      and opts.get('timeout_ms') == 60000,
+      'invalid_argument advances to timeout shape')
+epub = (b'PK\x03\x04' + b'0123456789abcdef' * 600000)[:total]
+ranges = []
+off = 0
+while off < total:
+    end = min(off + 4194304, total) - 1
+    ranges.append(dev.requests[0][0]['headers']['Range'])
+    dev.respond(status=206, save_bytes=epub[off:end + 1], headers={
+        'content-range': 'bytes %d-%d/%d' % (off, end, total)})
+    dev.pump()
+    off = end + 1
+check(ranges == ['bytes=0-4194303', 'bytes=4194304-8388607',
+                 'bytes=8388608-8399999'],
+      'three sequential part ranges')
+saved = dev.folders['Downloads'].get('Moby Dick - Herman Melville.epub')
+check(saved is not None and saved.encode('latin-1') == epub,
+      'parts assembled into the exact EPUB')
+texts = dev.draw()
+check(any(t == 'Exit app' for t in texts),
+      'completion screen after parts')
+
+# 12. Server ignores Range (200): clean failure, partial removed,
+# popup tap retries the download
+dev = Device()
+dev.load()
+dev.respond(listing([book(2701, 'Moby Dick', 'Melville, Herman')]))
+dev.tap(430, 140)
+dev.respond(err='http 200 13613858b, limit_exceeded')
+check('Range' in dev.requests[0][0].get('headers', {}),
+      'limit failure falls back to parts')
+dev.respond(status=200, save_bytes=b'PK\x03\x04' + b'x' * 1000)
+dev.pump()
+check(dev.folders['Downloads'] == {},
+      'range-ignored: nothing saved')
+texts = dev.draw()
+joined = ' '.join(texts)
+check('in parts' in joined and 'tap to retry' in joined,
+      'range-ignored shows human message')
+check('limit_exceeded' not in joined, 'raw firmware error hidden')
+dev.tap(240, 400)  # popup body -> retry download
+check(dev.requests
+      and dev.requests[0][0]['url'].endswith('/2701.epub3.images')
+      and 'headers' not in dev.requests[0][0],
+      'popup tap retries download from single save')
 
 print('ALL TESTS PASSED')

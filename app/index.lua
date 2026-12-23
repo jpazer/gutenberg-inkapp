@@ -19,7 +19,7 @@ local SIDE = 24
 local BTN_H = 76
 local BTN_Y = H - BTN_H - 8
 local C = {
-  VERSION = '0.1.1',  -- single source; manifest.json must match
+  VERSION = '0.1.2',  -- single source; manifest.json must match
   POPUP_PAD = 24,
   FOLDERS = { 'Downloads', 'Documents', 'Public' },  -- Books: unwritable
   PAGE_H = 42,
@@ -38,7 +38,14 @@ local C = {
   NOTICE_MS = 5000,
   CONTENT_GAP = 8,
   CHUNK = 32768,      -- temp-file copy chunk while saving an EPUB
+  -- Range part size for EPUBs too big for one save-to-file
+  -- request. The firmware cap is somewhere <=13.6MB (on-device
+  -- limit_exceeded, Dec 23) and the community docdownloader
+  -- app uses 8MB parts, so 4MB stays safely under any
+  -- plausible cap while keeping request count low.
+  RANGE_CHUNK = 4 * 1024 * 1024,
   TMP = 'gutenberg.tmp',
+  TMPCHUNK = 'gutenberg-part.tmp',
   API_PER = 32,       -- Gutendex page size
 }
 local UI = { folder = 'Downloads', gen = 0, downloaded = {} }
@@ -366,14 +373,22 @@ F.reset_flags = function()
   pending, busy = nil, nil
   UI.loading, UI.dl_id, UI.progress = nil, nil, nil
   pcall(function() ctx.files:remove(C.TMP) end)
+  pcall(function() ctx.files:remove(C.TMPCHUNK) end)
 end
 
--- opts: {url, save(name)|nil}; on_done(resp) / on_done(nil, err).
+-- opts: {url, save(name)|nil, headers|nil, allow_416|nil};
+-- on_done(resp) / on_done(nil, err).
 -- A new request supersedes any in-flight one. Save-to-file uses
 -- the docdownloader-style minimal shape first (full options with
 -- method/headers/timeout were refused with invalid_argument on
 -- device in the Wandering Inn app), then the full shape. No
 -- plain-body fallback for saves: an EPUB body would be capped.
+-- Ranged saves (large-EPUB parts) need a Range header, so their
+-- ladder is: save+headers only (no method/timeout), then
+-- save+headers+timeout (the docdownloader shape), then the full
+-- shape. Header+save is hardware-unverified in this app; an
+-- invalid_argument (or a timeout, in case the no-timeout shape
+-- gets a short firmware default) advances to the next shape.
 -- Gutendex uncached queries can take tens of seconds, so the
 -- timeout is 60s with a tick feeding the watchdog (the pattern
 -- that keeps long waits from tripping the firmware watchdog).
@@ -387,7 +402,19 @@ local function request(opts, label, on_done)
   local url = tostring(opts.url or ''):gsub('\\/', '/')
     :gsub('^%s+', ''):gsub('%s+$', '')
   local variants
-  if opts.save then
+  if opts.save and opts.headers then
+    local full = { ['User-Agent'] = UA }
+    for k, v in pairs(opts.headers) do full[k] = v end
+    variants = {
+      { url = url, save = { to = 'files', name = opts.save },
+        headers = opts.headers },
+      { url = url, save = { to = 'files', name = opts.save },
+        headers = opts.headers, timeout_ms = 60000 },
+      { url = url, method = 'GET', headers = full,
+        save = { to = 'files', name = opts.save },
+        timeout_ms = 60000 },
+    }
+  elseif opts.save then
     variants = {
       { url = url, save = { to = 'files', name = opts.save },
         timeout_ms = 60000 },
@@ -444,10 +471,13 @@ local function request(opts, label, on_done)
           retry_or_fail('network was occupied; tap again')
           return
         end
-        if type(resp) == 'table' and opts.save
-            and tostring(resp.error or resp.err or '')
-              :lower():find('invalid_argument', 1, true)
-            and variant_i < #variants then
+        local rerr_l = type(resp) == 'table'
+          and tostring(resp.error or resp.err or ''):lower() or ''
+        if opts.save and variant_i < #variants
+            and (rerr_l:find('invalid_argument', 1, true)
+              or (opts.headers
+                and (rerr_l:find('timeout', 1, true)
+                  or rerr_l:find('timed out', 1, true)))) then
           variant_i = variant_i + 1
           attempt()
           return
@@ -469,7 +499,8 @@ local function request(opts, label, on_done)
           if resp.error and body == '' and not opts.save then
             on_done(nil, tostring(resp.error)); return
           end
-          if code and code >= 400 then
+          if code and code >= 400
+              and not (opts.allow_416 and code == 416) then
             local detail = body_snippet(body)
             on_done(nil, 'HTTP ' .. code
               .. (detail ~= '' and (': ' .. detail) or ''))
@@ -477,6 +508,7 @@ local function request(opts, label, on_done)
           end
           on_done({ status = code, body = body,
             headers = resp.headers, ok = resp.ok,
+            saved = resp.saved,
             bytes = tonumber(resp.bytes),
             rerr = resp.error or resp.err })
         end)
@@ -705,11 +737,64 @@ local function folder_exists(folder, name)
   return ok and v == true
 end
 
-local function dl_fail(msg)
+local start_download  -- forward-declared for the retry popup
+
+-- Human failure popup; tapping it re-runs the download (same
+-- retry wiring as the Gutendex list popup). folder/target, when
+-- given, is a partial file to remove so no truncated EPUB is
+-- left on the shelf.
+local function dl_fail(msg, book, folder, target)
   UI.dl_id, UI.progress, busy = nil, nil, nil
   pcall(function() ctx.files:remove(C.TMP) end)
+  pcall(function() ctx.files:remove(C.TMPCHUNK) end)
+  if folder and target then
+    pcall(function() folder:remove(target) end)
+  end
   status = msg
+  if book then
+    UI.retry = function() start_download(book) end
+    UI.retry_status = msg
+  else
+    UI.retry, UI.retry_status = nil, nil
+  end
   refresh()
+end
+
+local function finish_download(book, target)
+  pcall(function() ctx.files:remove(C.TMP) end)
+  pcall(function() ctx.files:remove(C.TMPCHUNK) end)
+  UI.dl_id, UI.progress, busy = nil, nil, nil
+  F.record_download(book.id, target)
+  done_msg = {
+    book.title,
+    'Saved to ' .. UI.folder .. ' as ' .. target .. '.',
+    'Exit the app to open it from your Bookshelf.',
+  }
+  screen = 'done'
+  F.gc()
+  refresh()
+end
+
+-- Firmware save-to-file size ceiling: a 13.6MB EPUB failed
+-- on-device with rerr "http 200 13613858b, limit_exceeded".
+local function is_limit_err(s, bytes)
+  local l = tostring(s or ''):lower()
+  if l:find('limit', 1, true) then return true end
+  return s ~= nil and bytes ~= nil and bytes > 8 * 1024 * 1024
+end
+local function total_from_err(s)
+  return tonumber(tostring(s or ''):match('(%d+)%s*bytes')
+    or tostring(s or ''):match('(%d+)b[^%a]')
+    or tostring(s or ''):match('(%d+)b$'))
+end
+local function header_of(resp, name)
+  if type(resp) ~= 'table' or type(resp.headers) ~= 'table' then
+    return nil
+  end
+  for k, v in pairs(resp.headers) do
+    if tostring(k):lower() == name then return v end
+  end
+  return nil
 end
 
 -- Copy the downloaded temp EPUB into the chosen folder in
@@ -727,14 +812,15 @@ local function copy_to_folder(book, folder, target)
         -- read past end on some firmware: treat as finished
         data = ''
       else
-        pcall(function() folder:remove(target) end)
-        dl_fail('Download failed: could not read the EPUB.')
+        dl_fail('Download failed - tap to retry.',
+          book, folder, target)
         return
       end
     end
     if first then
       if data:sub(1, 2) ~= 'PK' then
-        dl_fail('Download failed: that was not an EPUB file.')
+        dl_fail('Download failed: that was not an EPUB file.',
+          book, folder, target)
         return
       end
     end
@@ -749,9 +835,9 @@ local function copy_to_folder(book, folder, target)
       end
       if not wok or wres == false
           or (wres == nil and werr ~= nil) then
-        pcall(function() folder:remove(target) end)
         dl_fail('Download failed: could not save to '
-          .. UI.folder .. '.')
+          .. UI.folder .. ' - tap to retry.',
+          book, folder, target)
         return
       end
       total = total + #data
@@ -761,17 +847,7 @@ local function copy_to_folder(book, folder, target)
       refresh()
     end
     if #data < C.CHUNK then
-      pcall(function() ctx.files:remove(C.TMP) end)
-      UI.dl_id, UI.progress, busy = nil, nil, nil
-      F.record_download(book.id, target)
-      done_msg = {
-        book.title,
-        'Saved to ' .. UI.folder .. ' as ' .. target .. '.',
-        'Exit the app to open it from your Bookshelf.',
-      }
-      screen = 'done'
-      F.gc()
-      refresh()
+      finish_download(book, target)
       return
     end
     if ctx.after then
@@ -783,7 +859,166 @@ local function copy_to_folder(book, folder, target)
   step()
 end
 
-local function start_download(book)
+-- Fallback for EPUBs over the firmware's single-save ceiling:
+-- fetch in Range parts (C.RANGE_CHUNK each), appending each part
+-- to the target in slices. url is the final (post-redirect)
+-- URL; total may be nil, in which case Content-Range, a short
+-- part, or a 416 ends the download. A 200 answer means the
+-- server ignored Range -- abort rather than save a truncated
+-- or oversized whole-file attempt.
+local function chunked_download(book, folder, target, url, total)
+  local off, first, hops = 0, true, 0
+  local function part_fail()
+    dl_fail('Download failed partway - tap to retry.',
+      book, folder, target)
+  end
+  local function too_large()
+    local size = total and string.format(' (%d MB)',
+      math.floor(total / 1048576 + 0.5)) or ''
+    dl_fail('Download failed: file too large' .. size
+      .. ' - tap to retry.', book, folder, target)
+  end
+  -- Append the first n bytes of the part temp file to target.
+  local function append_part(n, done)
+    local pos = 0
+    local function step()
+      if ctx.budget then pcall(function() ctx.budget:extend() end) end
+      if ctx.watchdog then pcall(function() ctx.watchdog:feed() end) end
+      if ctx.longtask then pcall(function() ctx.longtask:feed() end) end
+      local want = math.min(C.CHUNK, n - pos)
+      local ok, data = pcall(function()
+        return ctx.files:read(C.TMPCHUNK, pos, want) end)
+      if not ok or type(data) ~= 'string' or #data == 0 then
+        part_fail()
+        return
+      end
+      if first and pos == 0 and data:sub(1, 2) ~= 'PK' then
+        dl_fail('Download failed: that was not an EPUB file.',
+          book, folder, target)
+        return
+      end
+      local wok, wres, werr
+      if first and pos == 0 then
+        wok, wres, werr = pcall(function()
+          return folder:write(target, data) end)
+      else
+        wok, wres, werr = pcall(function()
+          return folder:append(target, data) end)
+      end
+      if not wok or wres == false
+          or (wres == nil and werr ~= nil) then
+        dl_fail('Download failed: could not save to '
+          .. UI.folder .. ' - tap to retry.',
+          book, folder, target)
+        return
+      end
+      pos = pos + #data
+      if pos < n then
+        if ctx.after then
+          local ok2 = pcall(function() ctx:after(1, step) end)
+          if ok2 then return end
+        end
+        step()
+        return
+      end
+      pcall(function() ctx.files:remove(C.TMPCHUNK) end)
+      done()
+    end
+    step()
+  end
+  local fetch_part
+  fetch_part = function()
+    if total and off >= total then
+      finish_download(book, target)
+      return
+    end
+    local last = off + C.RANGE_CHUNK - 1
+    if total and last >= total then last = total - 1 end
+    local want = last - off + 1
+    UI.progress = total and (off / total) or nil
+    local label = 'Downloading ' .. short(book.title, 32)
+    if total then
+      label = label .. string.format(' %d/%d MB',
+        math.floor(off / 1048576),
+        math.ceil(total / 1048576))
+    end
+    pcall(function() ctx.files:remove(C.TMPCHUNK) end)
+    request({ url = url, save = C.TMPCHUNK, allow_416 = true,
+        headers = { Range = 'bytes=' .. off .. '-' .. last } },
+      label,
+      function(resp, err)
+        if not resp then
+          if is_limit_err(err) then too_large() else part_fail() end
+          return
+        end
+        if resp.status and resp.status >= 300
+            and resp.status < 400 then
+          local loc = header_of(resp, 'location')
+          if loc and loc ~= '' and hops < 5 then
+            hops = hops + 1
+            if loc:sub(1, 1) == '/' then
+              loc = 'https://www.gutenberg.org' .. loc
+            end
+            url = loc
+            fetch_part()
+            return
+          end
+          part_fail()
+          return
+        end
+        if resp.status == 416 then
+          -- past the end: done if we already have bytes and
+          -- either the total is unknown or fully covered
+          if off > 0 and (not total or off >= total) then
+            finish_download(book, target)
+          else
+            part_fail()
+          end
+          return
+        end
+        if resp.rerr then
+          if is_limit_err(resp.rerr, resp.bytes) then
+            too_large()
+          else
+            part_fail()
+          end
+          return
+        end
+        if resp.status == 200 and (not total or want < total) then
+          dl_fail('Download failed: the server would not send'
+            .. ' this large file in parts - tap to retry.',
+            book, folder, target)
+          return
+        end
+        local cr = header_of(resp, 'content-range')
+        if type(cr) == 'string' then
+          local a, _, t = cr:match('bytes%s+(%d+)-(%d+)/(%d+)')
+          if a and tonumber(a) ~= off then part_fail(); return end
+          if t then total = tonumber(t) end
+        end
+        local ok, got = pcall(function()
+          return ctx.files:size(C.TMPCHUNK) end)
+        got = (ok and tonumber(got)) or resp.bytes or 0
+        if got <= 0 then part_fail(); return end
+        local take = math.min(got, want)
+        append_part(take, function()
+          off = off + take
+          first = false
+          UI.progress = total and (off / total) or nil
+          if total and off >= total then
+            finish_download(book, target)
+          elseif not total and got < want then
+            finish_download(book, target)  -- short part = EOF
+          else
+            fetch_part()
+          end
+        end)
+      end)
+  end
+  fetch_part()
+end
+
+start_download = function(book)
   if UI.dl_id then
     status = 'Download in progress - wait for it to finish.'
     return
@@ -807,20 +1042,27 @@ local function start_download(book)
   end
   UI.dl_id = book.id
   UI.progress = nil
+  UI.retry, UI.retry_status = nil, nil
+  status = nil
   pcall(function() ctx.files:remove(C.TMP) end)
+  pcall(function() ctx.files:remove(C.TMPCHUNK) end)
   local hops = 0
   local function fetch(url)
     request({ url = url, save = C.TMP },
       'Downloading ' .. short(book.title, 40),
       function(resp, err)
         if not resp then
-          dl_fail('Download failed: ' .. tostring(err))
+          if is_limit_err(err) then
+            chunked_download(book, folder, target, url,
+              total_from_err(err))
+          else
+            dl_fail('Download failed - tap to retry.', book)
+          end
           return
         end
         if resp.status and resp.status >= 300
             and resp.status < 400 then
-          local loc = resp.headers
-            and (resp.headers.location or resp.headers.Location)
+          local loc = header_of(resp, 'location')
           if loc and loc ~= '' and hops < 5 then
             hops = hops + 1
             if loc:sub(1, 1) == '/' then
@@ -829,11 +1071,18 @@ local function start_download(book)
             fetch(loc)
             return
           end
-          dl_fail('Download failed: redirect with nowhere to go.')
+          dl_fail('Download failed - tap to retry.', book)
           return
         end
-        if resp.rerr and (not resp.bytes or resp.bytes == 0) then
-          dl_fail('Download failed: ' .. tostring(resp.rerr))
+        if resp.rerr then
+          -- e.g. "http 200 13613858b, limit_exceeded" on a
+          -- large EPUB: retry the same final URL in parts
+          if is_limit_err(resp.rerr, resp.bytes) then
+            chunked_download(book, folder, target, url,
+              total_from_err(resp.rerr))
+          else
+            dl_fail('Download failed - tap to retry.', book)
+          end
           return
         end
         busy = 'Saving ' .. short(book.title, 40)
