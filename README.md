@@ -19,7 +19,7 @@ from gutenberg.org. Unofficial.
 
 ## Install
 
-Download `gutenberg-0.1.2.xtapp` from the
+Download `gutenberg-0.1.1.xtapp` from the
 [Releases page](https://github.com/jpazer/gutenberg-inkapp/releases),
 copy it to the SD card, and install it from the file browser. Requires
 Licorice firmware with InkApp API 2.33 and Wi-Fi.
